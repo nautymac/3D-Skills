@@ -244,8 +244,53 @@ Ship the bridge next to the emulator exe and say in the README that it is option
 | Exit hangs, process stays without a window, eye-tracking camera on | weaver destroyed on the emulation thread while the GUI thread waits | destroy weavers on a cleanup thread, then release the SR context (§9) |
 | Garbled 2D layer with texture filters on | filter applied to an emulated other-console picture | per-game `texture_filter = 0` (§9) |
 | Test keystrokes typed into another app | global `keybd_event` while the emulator is not in front | post messages to the emulator window (§11) |
+| Eyes swapped for seconds, only while the game runs behind (a heavy scene, frames that catch up) | picture-per-eye port: the eye of a display list guessed from the order of its DMA sends; under load a send comes after the frame's views began, or not at all, and the guess lands on the other buffer | tag each list by where the game wrote it - its DMA write pointer, read as the next frame starts (§14) |
+| One half black (on an SR panel: a black flash) for a moment between two 3D scenes; 3D off shows a loading screen there | a loading screen's frames, drawn by the game's own loop with no world step, tagged as the other eye of a left: paired with the last left of the scene before and held | tag a frame in which the world's step hook did not run as held - neither shown nor kept (§14) |
 
 ---
+
+## 14. Picture-per-eye ports: a display list's eye from where it was written
+
+Worked case: the Burnout 3 PS2 static-recompilation port (2026-11), stereo as two pictures a game step (a left
+after the step, a right with no step), the camera shifted per picture. The game builds a frame's display list
+into one of two buffers and sends it as the next frame starts, so a list is drawn in the picture *after* the
+frame that built it - its views must be made for that picture's eye, and the list tagged with it.
+
+- **Don't guess the buffer from the sends.** "The frame builds into the buffer it just sent" holds while
+  frames alternate cleanly. When the game falls behind real time (a crash's pile-up: frames that run two steps,
+  fewer lists sent than frames) a send arrives after the frame's views began, or not at all, the eye lands on
+  the other buffer, and that buffer's list goes out as the other eye's: the pairs show the two eyes swapped,
+  for seconds, then right again. A side-by-side disparity checker sees it as an exact mirror of the normal
+  shifts (all depth bands negated, high correlation) - not as a near object in front of the screen, which is
+  what it was first taken for.
+- **Find the write pointer.** At each view (the camera's begin-update hook) scan guest RAM, outside the list
+  buffers themselves, for words pointing into the buffers' range (mask uncached-segment bits), and print the
+  ones that changed since the last view. The DMA manager's write pointer is the word that walks through one
+  buffer during a frame's views and jumps to the other at the next frame; read as the next frame starts,
+  before its send, it is exactly where the list sent next begins (Burnout 3: `0x004E27E0`).
+- **Tag by region.** The game hook reports "the list the frame just over made ends here"; the engine keeps
+  the eye per MB of memory and gives a sent list the eye of its region, falling back to the old guess for a
+  game that doesn't report. Measured: the crash's swapped captures 18 -> 0 (Vulkan) and 53 -> 0 (Direct3D 11,
+  slower, so further behind), the garage and the race unchanged.
+- **A frame the game's own loop drew, not the stepped one, is no eye's.** Between two scenes of depth the game
+  may run its main loop without its world (a loading screen: Burnout 3's black LOADING between crash mode's
+  camera round the car and the start line). Its views still come - as a left's, since no step was due - and
+  the region rule above turned that left's list into the next picture's right: the window put the black
+  LOADING beside the last left of the scene before and held that pair for the whole load (a fifth of a
+  second; on an SR panel, a sudden black flash; 3D off and the port's own build showed the loading screen
+  whole, so it looked like the game's). Tag such a frame's lists "held" (a fourth eye value): the display
+  neither shows nor keeps them, and the next right waits for a fresh left, so the last good pair stays
+  through a short load and the next scene starts as a pair (a long load still drops the rate to the game's
+  own and shows flat). It took three cases, each found by a run that still flashed: (1) the hook that counts
+  the world's steps did not run in the frame; (2) it ran, but stepped where the right was due (the loading
+  loop's own ticks in its first frames - pacing asked for none); (3) the loading loop sends the list it has
+  just drawn *before* its next frame start, so the frame-start tag is one frame late - a list sent after the
+  frame's own views in a frame that did not step is held at the send. Watch a 10/s window monitor for one
+  half black, and run it more than once: the leftover case showed in about one run in two.
+- **Correlate captures with the log on one clock.** A window monitor that stamps each capture with the
+  performance counter (mod 1e5 s, as the port's eye log prints its times) lines a swapped capture up with the
+  pictures presented just before it - here they alternated left/right perfectly, which ruled out the pairing
+  and the tags' order and pointed at the lists' content.
 
 ## What this skill does NOT cover
 
