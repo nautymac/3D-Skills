@@ -457,14 +457,27 @@ if (flat || unmatched) {                       // on 2 consecutive measurements:
 
 ### 5.1 Aim-depth crosshair
 
-Reuse §1.2's `shift_px` at the depth sampled under the aim point (§4.1's "center" query), with a static fallback when the sample is invalid:
+Reuse §1.2's `shift_px` at the depth sampled under the aim point (§4.1's "center" query). When the sample has nothing finite to report, **hold the last finite depth**:
 
 ```c
-float z = adaptive_enabled ? center_depth_ema : -1.0f;
-if (z <= 0.0f) z = static_fallback_depth;
+// Per frame while aiming. sample: view-space z under the aim point,
+// <= 0 for "nothing finite" (open sky, cleared depth, no world drawn).
+if (!aiming) have_aim = false;                    // a new aim starts fresh
+else if (sample > 0.0f) {
+    if (!have_aim) { aim_ema = sample; have_aim = true; }
+    else aim_ema += (sample - aim_ema) * k;      // + deadband, see §4
+}
+// else: keep aim_ema as it is -- do NOT reset it
 
+float z = have_aim ? aim_ema : conv;              // nothing yet this aim: the screen plane
 float crosshair_shift = shift_px(z, separation, conv, eye_w, dir);
 ```
+
+**Infinity is not a depth to move the crosshair to.** The obvious implementation treats "sky won the sample" as `z = infinity` (or drops the smoothing history, so the shift falls to its at-infinity limit). Every time the aim point passes over open sky, a gap between objects, or a frame that draws no world, such as a transition or a one-frame hitch, the reticle then snaps to maximum depth behind everything and snaps back. That reads as flicker or as the crosshair "falling through" the scene. Instead, any sample with nothing finite in it keeps the last finite depth, and the EMA history survives it. Only the end of the aim (leaving first person, the reticle no longer seen) clears the history.
+
+With no finite depth yet in this aim, for example when the player first aims straight at the sky, put the reticle on the **screen plane** (`z = conv`, zero shift), not at infinity. It is the neutral, comfortable choice. At infinity it would sit at maximum separation behind the whole HUD. This was a deliberate owner choice in rt64-3ds (2026-10-28), replacing the version that reset to infinity. Also skip the old "static fallback depth" constant: it has no relation to the scene and jumps the reticle whenever the sampler misses.
+
+This is separate from §4's auto-convergence near/far statistics, where infinity is a legitimate answer: there, open sky correctly tells you nothing is near. The crosshair is different. It marks one point, and "I don't know what's under it" is not the same as "it's infinitely far".
 
 **Do not inherit a HUD-depth calibration into this path.** If the codebase already shifts flat UI by a slider, it is tempting — and correct for sign safety — to reuse that pipeline. Reuse the *sign convention*; do not reuse its magnitude constants. Those exist to make two UI paths agree with each other (a perspective-projected HUD versus an orthographic one, say) and are typically matched by eye. This path answers a different question: the reticle has to land on the disparity the **world** gets at that depth, which is fixed by the projection.
 
