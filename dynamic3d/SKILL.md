@@ -451,6 +451,32 @@ if (flat || unmatched) {                       // on 2 consecutive measurements:
 
 **Versus §4.1–§4.6.** Same goal — the nearest significant content at (or just in front of) the screen plane, nearer fast and farther slow — but no manual ceiling: these implementations let auto convergence move both ways and switch it **off** when the user presses a manual convergence key (Ctrl+F5/F6), with Ctrl+F2 to toggle it.
 
+### 4.8 Another controller to compare with: DisplayXR's picture rule and disparity ceiling
+
+*Added in the nautymac fork. From DisplayXR's [depth and convergence guide](https://github.com/DisplayXR/displayxr-runtime/blob/main/docs/guides/depth-and-convergence.md) and the code of its DXVK fork (`dxvk_stereo_autoconv.*`, `dxvk_stereo_ceiling.*`). Read, not run by us; the panel observations are theirs.*
+
+§4.3 keeps the *nearest* object inside a budget. This one looks for the *subject* and puts it on the screen, then limits the total depth separately. It fits pictures, video and games whose nearest pixel is often irrelevant (a gun, a wall at the edge).
+
+**Where the screen goes.** Work in nearness `q = 1/depth`, because disparity is linear in it.
+
+1. Reduce the depth buffer to a 64×36 grid about 8 times a second. Read it back through a ring of three buffers and never wait for it.
+2. Weight the cells: a Gaussian around the centre (sigma 0.35 of width and height), falling to half weight at the bottom edge.
+3. Take the weighted 80th percentile of `q`, and the highest peak of a 64-bin histogram that leaves out the farthest 15 % of the range. The screen plane is the average of the two. If only the far background has a peak, use the percentile alone.
+
+They warn against the mean depth and the tallest raw peak: both land on the far background and push most of the picture out of the screen.
+
+**Over time.** A critically damped follower with a time constant of 1.0–1.2 s (0.6 s visibly pumped on a panel) and a dead band of 4 % of the range. A scene cut needs two agreeing measurements and is then followed as a ramp of about 0.2 s, never a one-frame jump. With low confidence, hold the last value.
+
+**The disparity ceiling** is a separate limit on *separation*. With `q_c` the nearness of the screen plane, the disparity between the eyes, as a fraction of the picture width, is
+
+```
+d(q) = (sepR - sepL) / 2 * (1 - q / q_c)      positive = behind the screen
+```
+
+Compare the near end (98th percentile of `q`) and the far end (2nd percentile) with a budget of 6 % in front, 6 % behind and 12 % in total, and scale the separation down when one is exceeded, never up. Engage when the needed scale drops below 0.97 and release once every value is under 0.9 of its budget, so it does not toggle.
+
+**Percentages do not carry over between screens.** For comfort, use millimetres on the glass: `mm = 63 × viewing distance (m) × diopters`. Their outer limits: 14 mm in front / 18 mm behind at 0.4 m, 21 / 24 at 0.6 m, 37 / 35 at 1 m. These are limits, not targets: moving content and bright objects on black need less.
+
 ---
 
 ## 5. Dynamic / depth-aware crosshair and overlays

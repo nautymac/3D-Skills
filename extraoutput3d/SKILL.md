@@ -1,6 +1,6 @@
 ---
 name: extraoutput3d
-description: The stereo-3D output paths and variants that `output3d` defers — either because they need real OS-level plumbing or because they're niche variants you shouldn't reach for by default. (1) HDMI 1.4 frame-packed (720p60 / 1080p24 / 1080p60) — TaB-with-a-spec-mandated-blank-gap in the compose shader PLUS actually programming the display into the frame-packing video timing (a custom mode not normally exposed) via NvAPI / AMD ADL / CRU-ChangeDisplaySettingsExW, with the exact HDMI-3D timing table (1920×2205, 1280×1470, pixel clocks) and auto-apply/revert lifecycle. (2) Dual-monitor Dual-Display (+ vertically-flipped variant for mirror rigs) — spans the swap chain across the whole virtual desktop (SM_C*VIRTUALSCREEN), routes left monitor = L eye / right = R, and rides `output3d`'s automatic full-SbS native-render+upscale path because a two-16:9-monitor span is ~32:9. (3) The seven anaglyph variants beyond Red-Cyan Dubois — Green-Magenta Dubois (same technique, rarer coloring), simple channel-swap, iaian7 deghosted/contrast (with the two live-tunable Contrast/DeGhost knobs), half-color compromise, and Blue-Amber — which output3d keeps out of its default set (it ships only Red-Cyan Dubois, since red/cyan is the coloring people actually own); use these only when a user explicitly asks. Assumes you already have `output3d`'s shared compose/repack shader, SampleEye(), Anaglyph() dispatch + HDR normalize wrapper, per-eye texture cache, and full-SbS auto-detection — this skill is only the deferred paths that pair with those, not the stereo math (`dynamic3d`) or the core modes (`output3d`).
+description: The stereo-3D output paths and variants that `output3d` defers — either because they need real OS-level plumbing or because they're niche variants you shouldn't reach for by default. (1) HDMI 1.4 frame-packed (720p60 / 1080p24 / 1080p60) — TaB-with-a-spec-mandated-blank-gap in the compose shader PLUS actually programming the display into the frame-packing video timing (a custom mode not normally exposed) via NvAPI / AMD ADL / CRU-ChangeDisplaySettingsExW, with the exact HDMI-3D timing table (1920×2205, 1280×1470, pixel clocks) and auto-apply/revert lifecycle. (2) Dual-monitor Dual-Display (+ vertically-flipped variant for mirror rigs) — spans the swap chain across the whole virtual desktop (SM_C*VIRTUALSCREEN), routes left monitor = L eye / right = R, and rides `output3d`'s automatic full-SbS native-render+upscale path because a two-16:9-monitor span is ~32:9. (3) The seven anaglyph variants beyond Red-Cyan Dubois — Green-Magenta Dubois (same technique, rarer coloring), simple channel-swap, iaian7 deghosted/contrast (with the two live-tunable Contrast/DeGhost knobs), half-color compromise, and Blue-Amber — which output3d keeps out of its default set (it ships only Red-Cyan Dubois, since red/cyan is the coloring people actually own); use these only when a user explicitly asks. (4) Panels that weave in their own chip (Zondision ZIMO M1 and other FPGA/ASIC displays) — send a full-panel half-SbS frame, switch the display to 3D through its SDK or control panel, always switch it back; no weaver to integrate. Assumes you already have `output3d`'s shared compose/repack shader, SampleEye(), Anaglyph() dispatch + HDR normalize wrapper, per-eye texture cache, and full-SbS auto-detection — this skill is only the deferred paths that pair with those, not the stereo math (`dynamic3d`) or the core modes (`output3d`).
 ---
 
 # extraoutput3d — deferred output paths & niche variants
@@ -10,11 +10,12 @@ This is a companion to the **`output3d`** skill. `output3d` owns the two-pass pe
 - **They need OS-level plumbing** beyond a compose-shader branch (custom display timings; multi-monitor window spanning) that the core skill leaves out to stay engine/API-agnostic.
 - **They're niche variants** that shouldn't be the default — output3d ships only Red-Cyan Dubois anaglyph; the other seven anaglyph variants (Green-Magenta Dubois plus six non-Dubois techniques) live here so a reader isn't nudged toward them.
 
-The three families:
+The four families:
 
 - **Frame-packed** (§2) = TaB + a spec-mandated blank gap in the shader, **plus** actually driving the display into the HDMI-1.4 frame-packing video timing (a mode Windows won't expose on its own).
 - **Dual-display** (§1) = the SbS repack, **plus** spanning one swap chain across two physical monitors and positioning it over the virtual desktop.
 - **The seven anaglyph variants beyond Red-Cyan Dubois** (§3) = pure compose-shader branches (no OS plumbing) — Green-Magenta Dubois (rare coloring) plus the six non-Dubois techniques — separated out only because Red-Cyan Dubois is the right default and these are opt-in. **Recommend Red-Cyan Dubois (in `output3d` §4) unless a user explicitly asks for one of these.**
+- **Panels that weave in hardware** (§4, added in the nautymac fork) = plain half-SbS over the whole panel, **plus** telling the display when that picture is 3D.
 
 The first two are, at the pixel level, just SbS/TaB repacks — so they reuse `output3d`'s `SampleEye()` and per-eye cache unchanged; what makes them "extra" is everything *around* the shader. The third reuses `output3d`'s `Anaglyph()` dispatch and its HDR normalize/re-encode wrapper unchanged — only the per-variant matrix/accumulate math differs.
 
@@ -280,6 +281,48 @@ They trade off differently. Simple channel-swap is free but ghosts badly on satu
 ### 3.6 The shared-overlay black-screen guard applies here too
 
 If you use `output3d` §6.1's shared-shader overlay architecture, **these branches hit the same anaglyph+UI black-screen bug** as Dubois — worse, actually, because §3.2/§3.3/§3.4 each construct their own hardcoded-`alpha=1.0` `float4`, so a transparent UI pixel comes out opaque (black for the matrix/accumulate paths). Apply the identical fix: check `useUIOverlayMode` first and short-circuit to a plain single-eye sample before any of the math above. Or use the dedicated overlay shader (§6.2) and the whole bug class is gone. See `output3d` §6.1 for the full debugging recipe.
+
+---
+
+## 4. Panels that weave in hardware (Zondision ZIMO M1 and similar)
+
+*Added in the nautymac fork (2026-12). Compiled from public code and documentation: the Zondision adapter in [wiz3D](https://github.com/Stereopticon-Org/wiz3D/tree/main/ZimoAdapter) (LGPL-2.1) and [StereoLoom](https://github.com/Stereopticon-Org/StereoLoom) (MIT), and DisplayXR's [vendor plug-in guide](https://github.com/DisplayXR/displayxr-runtime/blob/main/docs/guides/vendor-plugin-onboarding.md), section "Displays that weave in hardware". The code below was not run by us.*
+
+Most glasses-free panels need a weaver on the GPU (`leiasr-integration`). Some do the interlacing in a chip in the monitor, during scan-out. The chip takes an ordinary packed frame, so the picture side is only `output3d`'s half-width SbS. There is no weave shader, no lens calibration and no eye position to feed; the display tracks the eyes itself.
+
+### 4.1 What the picture must be
+
+- **Half-width SbS filling the whole panel at its native resolution**: a borderless window over the full monitor, per-monitor DPI aware (`output3d` §3.1.1).
+- **The chip transforms the entire signal.** A window on the desktop cannot be 3D, and everything on screen is read as SbS: overlays, notifications and the mouse cursor must be drawn once per half or kept away.
+- **Never send an already woven picture.** Turn SR weaving off, or the image is interlaced twice.
+- Any tool that already writes half SbS works unchanged: geo-11, an API proxy (`api-proxy-stereo`), or the stereo modes of DisplayXR's DXVK and vkd3d-proton forks.
+
+### 4.2 Telling the display it is 3D
+
+HDMI's own 3D flag is not reachable from a Windows program. Displays use a vendor command, marked pixels in the picture, or a special display mode. For Zondision it is their SDK (`3DS_SDK.dll`, which talks to the installed 3DS service). The order used by the public adapter:
+
+1. `Client_CreateSession`, then `Client_Start3DSession` with the app key, `HARDWARE_WEAVING_SBS` and `CAMERA_FOLLOW_3D` (the tracking camera is on only while 3D is).
+2. `Client_SetAuto2D(Off)` if the app decides about 2D itself; subscribe to status changes, and to eye data if you want look-around.
+3. `Client_Set3DMode(_3D)` when the stereo picture is up, `_2D` for menus, on focus loss and on exit.
+4. Shut down with 2D first, then unsubscribe, `Client_Stop3DSession`, `Client_CloseSession`. Do not do this from `DllMain` while the *process* is ending: the SDK's threads are already gone.
+
+Three things that are easy to miss:
+
+- **3D is lost when the chip resets or the monitor reconnects.** On `ACT_ASICRESETTING`, or `ACT_MONITORSTATUS` with value 1, ask for 3D again.
+- **`GENERAL_ERR` from `Client_Set3DMode` can mean the service restarted.** Start the session again, renew the subscriptions, then retry.
+- **The same SDK also lists Leia SR displays.** Pick the display by its registered type (`ZLFDRegistered`), not the first one in the list.
+
+The switch itself can flicker; StereoLoom has an option to show black frames meanwhile.
+
+**Keys and licence.** Every session needs an app key. The SDK's evaluation key expires, so get your own from Zondision's developer portal before you ship. Both projects keep the key inside a separate adapter DLL and out of the source text, as Zondision asks of open-source projects. Load the SDK at run time (`LoadLibrary`) so the program still starts without it, and read the SDK licence before you redistribute its DLLs.
+
+### 4.3 Head-tracked perspective
+
+The chip only steers the two pictures to the eyes; the *scene* does not change when the viewer moves. For that, feed the SDK's eye positions (relative to the display's centre, right-handed, y up; smoothed values are provided) into an off-axis projection in your renderer. A game shifted by a wrapper can use the common offset of both eyes as a pan.
+
+### 4.4 The DisplayXR route
+
+DisplayXR has no Zondision plug-in as of 2026-12-23, but its [vendor template](https://github.com/DisplayXR/displayxr-vendor-template) (Apache-2.0) already supports this kind of display. In hardware mode, `process_atlas` is a plain copy, because views tiled 2×1 at scale 0.5 × 1.0 *are* the chip's input frame. A Zondision plug-in would add the 3D switch above, the eye positions, and `XRT_DP_WEAVE_SCOPE_SCANOUT`, which says that the whole panel is transformed, so windowed apps are refused instead of shown broken. That would bring DisplayXR's OpenXR apps, engine plug-ins and browser to the panel with head tracking. For a single game or tool, §4.1–§4.2 is far less work.
 
 ---
 

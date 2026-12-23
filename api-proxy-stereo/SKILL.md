@@ -27,7 +27,7 @@ Relationship to the other skills: the stereo math is `dynamic3d`'s clip-space pa
 
 **Cost.** Geometry stereo draws the right eye again. Expect roughly half the frame rate: Little Nightmares' UE4 menu went ~95 → ~45 fps (61 stereo, 40 mono passes per frame), Helldivers 2 ran ~36 fps at 4K per eye (1132 draws per frame, 635 stereo). That is what 3D Vision cost too. The one large exception is path tracing (§5.3).
 
-**Pick the route by what the exe really renders with.** Imports of `opengl32.dll` / `vulkan-1.dll` / `d3d12.dll` / `d3d11.dll` / `d3d9.dll` are a first guess, not proof (a Unity build can import opengl32 and render D3D11). If the wrapper never writes its log, the game is not using that API. D3D11 games are best served by geo-11/3Dmigoto; D3D9 and D3D11 games can also be translated to Vulkan with DXVK (`d3d9.dll`, or `d3d11.dll` + `dxgi.dll`) and get VK3D's generic engine — verified in Lara Croft GO and Little Nightmares, experimental. Routing D3D8–11 to OpenGL through WineD3D is covered in `wrapper-injection`.
+**Pick the route by what the exe really renders with.** Imports of `opengl32.dll` / `vulkan-1.dll` / `d3d12.dll` / `d3d11.dll` / `d3d9.dll` are a first guess, not proof (a Unity build can import opengl32 and render D3D11). If the wrapper never writes its log, the game is not using that API. D3D11 games are best served by geo-11/3Dmigoto; D3D9 and D3D11 games can also be translated to Vulkan with DXVK (`d3d9.dll`, or `d3d11.dll` + `dxgi.dll`) and get VK3D's generic engine — verified in Lara Croft GO and Little Nightmares, experimental. Routing D3D8–11 to OpenGL through WineD3D is covered in `wrapper-injection`. DisplayXR's public forks of DXVK (D3D11) and vkd3d-proton (D3D12) have a stereo mode of their own that writes side by side into the game's back buffer with no OpenXR runtime (`DXVK_STEREO=1`, `VKD3D_STEREO=1`; §5.2.1, §11). They are worth trying before writing a D3D11 or D3D12 engine; we have read them, not run them.
 
 ---
 
@@ -128,6 +128,7 @@ Two rules for every twin:
 
 - **Start it with the left content.** The game may have drawn into or uploaded the texture before it became stereo; a fresh twin made Amnesia's right eye read garbage (cyan banded lighting). GL: `glCopyImageSubData` per level; Vulkan: twins made while the original is already in use start `UNDEFINED`, so bring them into the original's tracked layout.
 - **Mirror every copy, clear, resolve and barrier** onto the twins, or the right-eye post chain reads stale data.
+- **One-time content counts too, and your own copy obeys the game's state.** Two cases from DisplayXR's Minecraft port (OpenGL ES, [porting notes](https://github.com/DisplayXR/displayxr-play-android/blob/main/docs/android-game-porting.md)). A depth texture was cleared once, at creation, and never again: the later twin had garbage where the sky should be, so only the right eye's night sky was wrong, and no matrix setting changed it. Seeding every twin from its original fixed it, but the seeding blit ran with the game's 1024×1024 scissor box still enabled, so a vertical line appeared where the copied part ended. Turn the scissor test (and write masks, for clears) off around every copy you issue and restore them after. They seed at the frame boundary, because copying inside the pass that writes the original stalled that GPU. The signature: a fixed defect in one eye, present from the first frame, immune to every matrix switch.
 
 ---
 
@@ -156,6 +157,9 @@ A shadow FBO per game FBO whose attachments are the clones; the default framebuf
 - Draws into stereo targets are recorded twice (left constants/targets/tables, then right-half RTV/DSV, right-half tables, right constants). Barriers, clears, discards, copies and resolves are mirrored; render passes are emulated; bundles and `ExecuteIndirect` are handled.
 - **Compute dispatches that write a stereo UAV run twice** — decide from the UAV registers the shader declares (reflection), not by guessing.
 
+- **The same design inside vkd3d-proton** (DisplayXR's fork, `libs/vkd3d/stereo_heap.h`) keeps the right eye's descriptors in a second image of the heap and moves the **heap base** for the right eye, so table offsets, GPU handles and bindless indices are the same in both eyes. A proxy on native D3D12 cannot move the base; the `i + count` layout above works through table offsets, so a shader that indexes `ResourceDescriptorHeap[i]` itself (SM 6.6) would still read the left half. That last point follows from the two designs and is not tested.
+- It decides which dispatches run twice with **one bit per descriptor slot** ("this slot holds a UAV of a twinned texture"), kept up to date on descriptor writes and copies, and tests only the UAV ranges of the bound tables. A dispatch that merely reads stereo textures and writes mono data runs once, or a simulation step would advance twice per frame.
+
 ### 4.4 Buffers written by duplicated passes — tile lists, counters, indirect args
 
 The Helldivers 2 mission bug: staircase-edged black blocks. Tiled light culling appends into lists through manual 4-byte atomic counters (230,400-entry lists, 48-byte indirect argument records). Duplicate those dispatches over a **mono** buffer and both eyes append into the same list: it overflows, tiles go unprocessed, and the right eye reuses the left eye's light lists (wrong lighting around the character).
@@ -180,6 +184,49 @@ Deferred lighting, screen-space shadows, SSAO, fog and decals reconstruct world 
 - **The fix is per-eye matrices** ("stage 2"): per-eye copies of projection/inverse-projection/view-projection in the constant buffers, or regex patches of lighting/shadow shaders (geo-11's matrix analyser / `fix_BackProjection*` plus per-game `ShaderRegex`). DX12_3D has an experimental `[Matrices]` redirect (camera matrices found by reflection names, rewritten per eye inside the shader). In Helldivers 2 it gave only a small measured gain once light lists were per eye (§4.4) and coincided with a one-tile dark strip, so it ships off. Lower separation and convergence hide the ghost; otherwise route the game to geo-11, whose community fixes solve it per game.
 - **Fixing one by hand in geo-11 direct mode (D3D11), worked example — Red Faction Guerrilla Re-Mars-tered.** Symptom: cloud and sun shadows looked present in one eye only; side by side, the same rock was sunlit in one eye and shadowed in the other. The shadow-mask pixel shader rebuilt the view position from depth as `view = float3(ndc.xy * invProj.zw, 1) * linearZ` and then fetched the shadow map and the cloud projection texture with it — mono, so each eye looked up a world point shifted the opposite way. Fix in the shader's `ShaderFixesDM\<hash>-ps.txt` (asm), right after the reconstruction: `view.x -= StereoParams.x * (linearZ - StereoParams.y) * invP00` (`invP00` is the constant that scaled `ndc.x`). In geo-11 DM asm, `StereoParams` (t125) is a **Buffer**: `dcl_resource_buffer (float,float,float,float) t125` + `ld r, l(0,0,0,0), t125` — a `texture2d` declaration or `ld_indexable` in a `ps_4_0` shader does not work. `.x` = signed per-eye separation, `.y` = convergence. Patch every variant of the pass (here a 4-tap and a 1-tap PCF version). Things that looked plausible and were **not** the cause: `dm_deferred_context_queue_per_eye` (the game records its materials in a deferred context, but 0 and 1 gave the same wrong shadows) and `surface_square_createmode`. Delete a stale `<hash>-ps.bin` next to the txt after editing, or a restart may load the old binary.
 
+### 5.2.1 Per-eye camera matrices, the full recipe (DisplayXR's DXVK fork)
+
+*Read in the source of [displayxr-dxvk](https://github.com/DisplayXR/displayxr-dxvk) at `e12467f` (`src/d3d11/d3d11_stereo_viewcb.{h,cpp}`, zlib). The algebra below was checked numerically for reverse-Z infinite, forward-Z and jittered projections. We have not built the fork or run it in a game.*
+
+It does generically what a per-game fix does by hand: it keeps a patched copy of the camera constant buffer for each eye and binds that copy when the pass runs for that eye.
+
+**The algebra.** With row vectors (`clip = x * M`), the shift `x' = x + sep * (w - w_c)` is one matrix, applied in clip space:
+
+```
+u = (sep, sepY, 0, 0)          v = e_w - w_c * P^-1[:, w]        (P = the camera's projection)
+S = I + v * u^T                S^-1 = I - v * u^T / (1 + u . v)
+```
+
+(`sepY` is the same vertical shift in both eyes, for a viewer whose height is tracked; otherwise 0.)
+
+| Constant | Per-eye value |
+|---|---|
+| anything → clip (`P`, `VP`, `WVP`) | `M * S` |
+| clip → anything (`P^-1`, `VP^-1`) | `S^-1 * N` |
+| clip → previous clip (reprojection) | `S^-1 * C * S_prev` |
+| screen → world, screen → shadow map | the same `S^-1`, conjugated with that matrix's own screen → clip mapping |
+| camera position | moved by `b = sep * w_c / P00` along the camera's right axis |
+| model, bones, light and shadow-map projections | unchanged |
+
+Left mono, a pass that rebuilds positions is wrong by `sep * (z - w_c) / P00` in view-space x. That is exactly the term the hand fix in §5.2 subtracts, so the two agree.
+
+Four rules that go with it:
+
+- **Never shift twice.** A stage that reads a sheared copy must not also get the generic vertex shift.
+- **`S_prev` uses the previous frame's separation and convergence.** With head tracking or auto-convergence they change every frame; with the current values, a moving viewer reads as scene motion and temporal AA smears.
+- **Move the camera position as well as the matrices**, or passes that work with "camera position + depth × ray" (fog, specular) stay mono.
+- **A wrong match must do nothing.** Every candidate is verified by content on each upload and left alone if the check fails.
+
+**Finding the matrices, in this order:**
+
+1. *Fixed layouts, verified by value.* Unreal 4.25's view buffer is 8192 bytes with the projection at +448 and its inverse at +576. Unreal 5.7 has the same size and those same offsets, but other fields moved, so the two are told apart by where the camera's origin **and forward vector** sit (the origin alone is not enough: it is usually zero in both). Unity's built-in `UnityPerFrame` is 368 bytes: projection +80, view +144, view-projection +272. In one Unity 6 variant the projection slot is zero, and it is derived from the other two.
+2. *By structure, for other engines* (`d3d11.stereoViewCbStructure`, off by default). In any matrix that maps to this camera's clip space, the x, y and w axes are mutually orthogonal and their lengths are in the ratio `P00 : P11 : 1`; an inverse shows the same in its rows. Test both storage orders, and reject square aspects (shadow maps, cube faces).
+3. *Screen → shadow matrices by value*, once a view is known. Otherwise sun and spot shadows slide across the floor as the viewer moves.
+
+**Cost.** Do not scan a *mapped* constant buffer: it is write-combined memory, and reading every one back cost them 35 ms per frame on an integrated GPU. Check only the few signature floats there, and scan in full only what arrives through `UpdateSubresource`. Buffer sizes that did not match in their first 256 uploads are looked at once in 32 afterwards.
+
+**What it still cannot reach: shaders that read single elements of an inverse projection.** `vec4(x * invP[0].x, y * invP[1].y, …)` assumes a symmetric frustum and skips the terms a per-eye matrix carries, so no constant can fix it. Rewrite the shortcut into the full multiply. In Minecraft, 13 shaders (sun light and shadows, fog, reflections) needed that. List every shader that mentions an inverse camera matrix before you trust the constant-buffer route.
+
 ### 5.3 Path tracing — trace each half from its own eye
 
 Quake II RTX is fully path traced; vertex shifts do nothing. The working fix (VK3D per-game profile, built from the GPL Q2RTX sources) **traces the left half of the frame from the left eye and the right half from the right eye**, off-axis cameras converging at the convergence distance: the ray count stays that of a mono frame. Measured at 4K: mono 31.2 fps, SBS 30.5, SR-woven 29.5–31 — against the frame-halving of sequential-frame wrappers. Details that mattered: the primary-ray, reflection/refraction and gradient-reprojection shaders all pick the eye by screen half; HUD pictures are drawn into both halves; the first-person gun is traced with cameras much closer together (it is ~4 units from the camera). Rebuild the unmodified sources first and require a byte-identical match with the shipped shader pack before compiling your patch.
@@ -187,6 +234,13 @@ Quake II RTX is fully path traced; vertex shifts do nothing. The working fix (VK
 ### 5.4 Flat content
 
 Videos, comic panels, CPU-composited frames and orthographic 2D games have no depth to shift (`w == 1` everywhere). That is `flat2d-layered-depth` (layered depth rules) or AI depth — not something this engine can fix.
+
+### 5.5 Games that draw both eyes themselves
+
+Some engines still contain a working side-by-side path (Unreal's instanced stereo). Then nothing needs duplicating, but two things usually break. DisplayXR's forks fix both; we have only read the code:
+
+- **2D content is drawn once across both halves** (menus, HUD, loading screens). `d3d11.sbsUiSplit` / `VKD3D_SBS_UI_SPLIT` catches a back-buffer draw whose viewport crosses the centre line and draws it once per half, squeezed. `…UiShift` sets its depth (0 = at the screen).
+- **Unreal 4.25's instanced stereo loses the baked ambient light in the right eye.** The static-mesh vertex shader indexes its per-instance data with `SV_InstanceID >> 1`, except the lightmap scale and bias, which use the raw id. `VKD3D_UE_INSTANCED_STEREO_FIX=1` rewrites that one load in the DXBC (`libs/vkd3d-shader/dxbc_instance_fix.c`).
 
 ---
 
@@ -292,6 +346,9 @@ In-process probes can't see presentation bugs (§6.1). Record the display with D
 | Right eye flat grey from the first full-resolution pass | Vendor upscaler (DLSS) outside duplication | Engine upscaler / native; per-eye upscaler is the real fix (§5.1) |
 | Ghost / shadows offset by the eye shift, grows with convergence | Screen-space passes reconstruct with mono matrices | Per-eye matrices or per-game fixes (§5.2) |
 | geo-11: shadows (or clouds, lights) differ between eyes, one eye lit where the other is shadowed | Shadow-mask PS rebuilds the position from depth with the mono projection | `x -= StereoParams.x*(z - StereoParams.y)*invP00` in the PS; StereoParams is a Buffer in DM asm (§5.2, overlay check §8.3) |
+| One eye wrong in a fixed region (sky, a band ending at a straight vertical line), from the first frame, whatever the matrices | The twin missed a one-time clear, or your seeding copy was cut by the game's scissor box | Seed twins at the frame boundary with the scissor test off (§3) |
+| Per-eye matrices are in place, yet shadows or fog still sit at the wrong depth | The shader reads single elements of the inverse projection | Rewrite it to the full matrix multiply (§5.2.1) |
+| Shadows or edges trail behind when the viewer's head moves | Previous-frame matrices sheared with the current eye | Shear them with the previous frame's separation and convergence (§5.2.1) |
 | Path-traced game flat | Vertex shift has no effect on rays | Trace each half from its eye (§5.3) |
 | Half-drawn or un-woven frames flash, probes see nothing | Compositor showing the back buffer mid-frame | Virtual back buffer (§6.1); verify with desktop duplication (§8.4) |
 | Screen goes black or white for a whole shot; eyes are fine | Game's frame-end blend state applied to your weave | Full state guard (§6.2) |
@@ -318,6 +375,9 @@ In-process probes can't see presentation bugs (§6.1). Record the display with D
 | [nautymac/OGL3D-SR](https://github.com/nautymac/OGL3D-SR/tree/flato3d) `flato3d` | Later generic fixes: own GL 1.1 exports from `wglGetProcAddress`, texture views and multisample clones, strip rule, `glClipControl` in the guard, hotkey swallowing, presentation window on the game window's thread |
 | VK3D (not public) | Vulkan generic engine described in §2.3, §3, §4.2; Quake II RTX profile (§5.3) |
 | DX12_3D (not public) | D3D12 engine described in §2.4–2.5, §4.3–4.4, §5.1–5.2, per-pass dumper |
+| [DisplayXR/displayxr-dxvk](https://github.com/DisplayXR/displayxr-dxvk) (zlib; `src/util/stereo` is Boost BSL-1.0) | D3D11 stereo inside DXVK: every option is explained in `dxvk.conf`; per-eye camera constants (§5.2.1), per-eye replay with both layers kept bound, depth-driven auto-convergence and a disparity ceiling (`dynamic3d` §4.8), a probe that detects flat screens. No releases; CI builds are under Actions. Read, not run |
+| [DisplayXR/displayxr-vkd3d-proton](https://github.com/DisplayXR/displayxr-vkd3d-proton) (LGPL-2.1: study it, or keep it a separate DLL under its own licence) | The same for D3D12: twin heaps and the UAV slot map (§4.3), the UE4 instanced-stereo fix (§5.5). Read, not run |
+| [Stereopticon-Org/wiz3D](https://github.com/Stereopticon-Org/wiz3D) (LGPL-2.1) | Stereo wrapper for DirectX, OpenGL and Vulkan with a long list of tested games; also drives Zondision panels (`extraoutput3d` §4). Only its Zondision code and README were read |
 | [helifax/OGL-3DVision-Wrapper](https://github.com/helifax/OGL-3DVision-Wrapper) | The 3D Vision-era OpenGL wrapper; studied for design, case study in §8.5 |
 
 ---

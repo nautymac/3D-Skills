@@ -68,9 +68,9 @@ Leia publishes developer previews of the runtime and the SDK at [LeiaInc/LeiaSR-
 **The Windows SDK archive** (1.39.2: 21.7 MB) unpacks to one folder, `LeiaSR-SDK-<version>+<build>-win64-Release/`, with `include/`, `lib/` (import and static libraries, CMake packages under `lib/cmake/`), `examples/`, `third_party/` (glog, OpenCV 3.4.3, Leap), `License.txt`, `LICENSES.txt`, and an `Install.bat` that only runs `setx LEIASR_SDKROOT <that folder>`. There are **no DLLs** in it (the runtime installs them) and **no 32-bit libraries**: a 32-bit host (A.13.1) still needs the 1.34.10 x86 SDK. It is laid out flat, not in SR-lib's `SR-SDK-<version>/x64` nesting, so SR-lib's package does not find it as is. It carries **two APIs side by side**:
 
 1. **The classic C++ `SR::` SDK** that the rest of this skill is written against: the same header tree (`sr/management/srcontext.h`, `sr/weaver/glweaver.h`, `dx9weaver.h` … `dx12weaver.h`), import libraries for `SimulatedRealityCore.dll`, `SimulatedRealityDirectX.dll`, `SimulatedRealityOpenGL.dll`, `DimencoWeaving.dll` and the rest, and one CMake package per module (`simulatedreality`, `srCore`, `srDirectX`, `srOpenGL`, `srVulkan`, …). New next to 1.34.10: **`sr/weaver/vkweaver.h`**, a native Vulkan weaver (below), and `srSDK_compat/` headers that put a subset of the `SR::` classes on top of the v2 loader.
-2. **The v2 C99 API** (`sr/sr.h`, plus `sr_dx11.h`, `sr_dx12.h`, `sr_gl.h`, `sr_vk.h`, `sr_metal.h` per graphics API): opaque handles (`SrInstance`, `SrWeaver`, `SrDisplay`, `SrLens`), `srCreateInstance` → `srInitialize`, `srCreateWeaverDX11` / `DX12` / `GL` / `Vulkan` / `Metal`, `srWeaverSetInputTexture*`, `srWeaverWeave`, and the crosstalk, latency, lens and tracking controls as plain functions. `sr_gl.h` and `sr_vk.h` declare their own handle typedefs and include no OpenGL or Vulkan header.
+2. **The v2 C99 API** (`sr/sr.h`, plus `sr_dx11.h`, `sr_dx12.h`, `sr_gl.h`, `sr_vk.h`, `sr_metal.h` per graphics API): opaque handles (`SrInstance`, `SrWeaver`, `SrDisplay`, `SrLens`), `srCreateInstance` → `srCreateWeaverDX11` / `DX12` / `GL` / `Vulkan` / `Metal` → `srInitialize` (**last**, and once: the same order trap as A.2), then `srWeaverSetInputTexture*` and `srWeaverWeave` per frame, and the crosstalk, latency, lens and tracking controls as plain functions. `sr_gl.h` and `sr_vk.h` declare their own handle typedefs and include no OpenGL or Vulkan header.
 
-**How the v2 API loads.** You link a *static* loader: `find_package(srSDK)` → `srSDK::loader` (`srSDK_loader.lib`, which needs `advapi32`; `libsrSDK_loader.a` on Linux). Its trampolines load the runtime on the first call: `LeiaSR_runtime.dll`, located through the `SOFTWARE\Leia\LeiaSR\1` registry key (on Linux `libLeiaSR_runtime.so` from the `leiasr-runtime` package). The SDK's own README calls this `find_package(LeiaSR)`; in 1.39.2 the package is named **`srSDK`**. Consequences:
+**How the v2 API loads.** You link a *static* loader: `find_package(srSDK)` → `srSDK::loader` (`srSDK_loader.lib`, which needs `advapi32`; `libsrSDK_loader.a` on Linux). Its trampolines load the runtime on the first call: `LeiaSR_runtime.dll`, located through the `SOFTWARE\Leia\LeiaSR\1` registry key (on Linux `libLeiaSR_runtime.so` from the `leiasr-runtime` package). The repository's README calls this `find_package(LeiaSR)`; in the 1.39.2 archives the package is named **`srSDK`**. Consequences:
 
 - **No SR DLL in your import table**, so the delay-load list and the SEH preflight of A.3 are not needed on this path. A missing runtime is an ordinary error: `SR_ERROR_RUNTIME_UNAVAILABLE` (−4), with the reason in `srGetLastLoaderError()`, and the load is retried on the next call.
 - **Forward and backward compatible by construction.** The dispatch table is append-only; an older loader passes a smaller table to a newer runtime, and a function the runtime lacks is a `NULL` slot. `srGetRuntimeVersion` and `srGetRuntimeCapabilities` tell you what you got.
@@ -93,7 +93,7 @@ Leia publishes developer previews of the runtime and the SDK at [LeiaInc/LeiaSR-
 
 **`leiasr-probe`** (release `probe-v1.0.0`): one dependency-free executable per platform (Windows x64 signed, Windows on ARM, Linux, macOS) that prints one line of JSON and exits **0** when a Leia display is attached, **1** when there is none, **2** when SR Service is running (it then opens no port; LeiaSR is installed), **3** on failure. It never changes device state. A display that is found but cannot be read reports `"identified": false` and a `reason`; `disabled` means Windows has the display's port disabled, which SR Service does while the lens is off and leaves that way after it stops. An installer that adds SR weaving only on Leia machines can branch on exit 0 or 2 instead of guessing from installed files.
 
-**DisplayXR:** [DisplayXR](https://displayxr.org), an OpenXR runtime for tracked 3D displays, runs on Leia panels through its Leia plugin, which needs a LeiaSR runtime (1.34.8 or later; each release lists the DisplayXR versions it was tested with).
+**DisplayXR:** [DisplayXR](https://displayxr.org), an OpenXR runtime for tracked 3D displays, runs on Leia panels through its Leia plugin, which needs a LeiaSR runtime (1.34.8 or later; each release lists the DisplayXR versions it was tested with). The [plugin's source](https://github.com/DisplayXR/displayxr-leia-plugin) (Apache-2.0) is a second complete integration to read next to SR-lib: D3D11, D3D12, OpenGL and Vulkan, against the v2 C API, with `docs/weaver.md` (what each weaver reads, saves and restores) and `docs/late-latching.md` (see A.14).
 
 ### Use the CMake package — don't hand-roll the SDK paths
 
@@ -1343,6 +1343,32 @@ void CleanupLoop() {                      // one detached thread, started on the
 ---
 
 # Part B — Per-backend specifics
+
+## A.14 Latency — steady weaves first, late latching last
+
+*Added in the nautymac fork (2026-12). API facts are from the 1.39.2 headers (`sr_weaver.h`, `dx11weaver.h`, `vkweaver.h`; the DX11 note is the same in 1.34.10). Measurements and verdicts are DisplayXR's, from the documents named below. We have not repeated them.*
+
+What reads as "the 3D swims when I move" is usually not the average delay but weaves that arrive irregularly: each refresh that shows an old weave freezes the parallax, and the next one jumps. DisplayXR's finding is that a steady 33 weaves per second looks better than a rate swinging between 28 and 50 ([weave cadence vs. eye prediction](https://github.com/DisplayXR/displayxr-runtime/blob/main/docs/reference/weave-cadence-vs-eye-prediction.md)). In order of value:
+
+1. **Weave as late as possible**, just before `Present`, not at the start of the frame. The weaver predicts the eye position when `weave()` runs.
+2. **Weave every refresh, even when the game is slower.** Keep the last SbS picture and weave it again with a fresh eye position: a game at 15 fps still gets a correctly steered picture at 60 Hz. Doing this from inside someone else's `Present` needs your own present thread or window. Late latching expects one `weave()` per frame, so do not combine the two.
+3. **Tell the predictor the truth.** `setLatencyInFrames` (the default mode) follows the monitor's refresh rate; use `setLatency` (microseconds) when you know the real weave-to-screen time.
+4. **Late latching last.** It corrects the eye position of frames that are recorded but not yet shown, so it needs **at least two frames in flight** and does nothing in a low-latency present path.
+
+| Backend | Late latching |
+|---|---|
+| DX11 | Supported; one `weave()` per frame, not on deferred contexts |
+| OpenGL | Supported, same condition |
+| Vulkan (1.39+) | Only if you call `weaveSubmitted` / `srWeaverWeaveSubmittedVulkan` after the submit; otherwise silently none |
+| DX12 (also DX10, DX9) | Not implemented; in the v2 API the enable call returns success and does nothing |
+
+In the v2 API it is **on by default**, so an A/B test has to switch it *off* for one side. `srWeaverIsLateLatchingEnabled` reports the setting, not the effect. DisplayXR withdrew its one positive measurement and calls the effect unverified on every backend, so do not promise users a gain from it.
+
+**Laptops whose panel hangs on the integrated GPU.** If the game renders and weaves on the discrete GPU, every woven frame is copied across to the integrated GPU to be shown. On one such laptop (Intel UHD + RTX 3080 Laptop, 4K panel), weaving and presenting on the integrated GPU cut the time from present to screen from 42 ms to 16 ms ([hybrid iGPU weave](https://github.com/DisplayXR/displayxr-runtime/blob/main/docs/investigations/hybrid-igpu-weave.md)). In that test the whole small demo ran on the integrated GPU, so the 16 ms does not include carrying a real game's frame over. That transfer has to go through a **D3D12 cross-adapter heap**: on that machine every way of sharing a D3D11 texture between the adapters failed with `E_INVALIDARG`. Laptops where the panel is switched to the discrete GPU (MUX, Advanced Optimus) gain nothing. Check with `IDXGIAdapter::EnumOutputs` which adapter owns the panel.
+
+**Weaving only part of the window.** The viewport may be a sub-rectangle (a video inside an app), with an input texture that holds only that part, and `weave()` may run once per rectangle. The back buffer must still match the window's client area in physical pixels, because the lens phase is computed from the position on the panel. To move a live weaver to another window, call `setWindowHandle` instead of recreating it; DisplayXR measured about 200 ms for a new weaver.
+
+---
 
 ## B.1 OpenGL
 
